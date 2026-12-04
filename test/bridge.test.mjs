@@ -11,6 +11,11 @@ import {
   hasImageInput,
 } from "../src/prompt.mjs";
 import {
+  normalizeToolsSpec,
+  parseToolCallsFromText,
+  ToolCallStreamParser,
+} from "../src/tools.mjs";
+import {
   formatOpenAIModel,
   formatOpenAIModelsList,
   parseAgyModels,
@@ -328,6 +333,331 @@ process.stdin.on("data", chunk => {
     });
     assert.equal(errRes3.status, 400);
 
+  } finally {
+    await closeServer(bridge);
+    rmSync(agyDir, { recursive: true, force: true });
+  }
+});
+
+test("buildAgyPrompt includes tool definitions, tool_choice, legacy function_call, and Responses tool items", () => {
+  const prompt = buildAgyPrompt({
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: "get_weather",
+          description: "Get weather for a city",
+          parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+        },
+      },
+    ],
+    tool_choice: { type: "function", function: { name: "get_weather" } },
+    parallel_tool_calls: false,
+    messages: [
+      { role: "user", content: "Weather in Chicago?" },
+      { role: "assistant", content: null, function_call: { name: "get_weather", arguments: '{"city":"Chicago"}' } },
+      { role: "tool", tool_call_id: "call_w1", name: "get_weather", content: { temp: 45, unit: "F" } },
+    ],
+  });
+  assert.match(prompt, /EXTERNAL CLIENT TOOLS:/);
+  assert.match(prompt, /"name":"get_weather"/);
+  assert.match(prompt, /TOOL CHOICE CONSTRAINT: You MUST call the tool "get_weather"\./);
+  assert.match(prompt, /PARALLEL TOOL CALLS DISABLED/);
+  assert.match(prompt, /Assistant:\nTool call \(get_weather\):\n\{"city":"Chicago"\}/);
+  assert.match(prompt, /Tool output \(call_w1\) \(tool: get_weather\):\n\{"temp":45,"unit":"F"\}/);
+
+  const responsesPrompt = buildAgyPrompt({
+    input: [
+      { role: "developer", content: "Be helpful." },
+      { type: "function_call", call_id: "fc_1", name: "lookup", arguments: '{"q":"test"}' },
+      { type: "function_call_output", call_id: "fc_1", output: "ok" },
+      { type: "tool_call", call_id: "tc_1", name: "ping", arguments: "{}" },
+      { type: "tool_call_output", call_id: "tc_1", output: "pong" },
+    ],
+  });
+  assert.match(responsesPrompt, /System instructions:\nBe helpful\./);
+  assert.match(responsesPrompt, /Assistant:\nTool call \(lookup\):\n\{"q":"test"\}\n\[tool_call_id: fc_1\]/);
+  assert.match(responsesPrompt, /Tool output \(fc_1\):\nok/);
+  assert.match(responsesPrompt, /Assistant:\nTool call \(ping\):\n\{\}\n\[tool_call_id: tc_1\]/);
+  assert.match(responsesPrompt, /Tool output \(tc_1\):\npong/);
+});
+
+test("parseToolCallsFromText and ToolCallStreamParser handle tags, partial chunks, and HTML passthrough", () => {
+  const spec = normalizeToolsSpec({
+    tools: [
+      { type: "function", function: { name: "get_weather", parameters: { type: "object" } } },
+      { type: "custom", name: "code_exec", description: "Run snippet" },
+    ],
+  });
+
+  // Single <tool_calls> block with fenced JSON
+  const fenced = parseToolCallsFromText(
+    "Let me check.\n<tool_calls>\n```json\n[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"NYC\"}}]\n```\n</tool_calls>",
+    spec
+  );
+  assert.equal(fenced.text, "Let me check.");
+  assert.equal(fenced.toolCalls.length, 1);
+  assert.equal(fenced.toolCalls[0].name, "get_weather");
+  assert.equal(fenced.toolCalls[0].arguments, '{"city":"NYC"}');
+  assert.match(fenced.toolCalls[0].id, /^call_/);
+
+  // Unknown tool names are ignored
+  const unknown = parseToolCallsFromText('<tool_calls>[{"name":"not_declared","arguments":{}}]</tool_calls>', spec);
+  assert.equal(unknown.toolCalls.length, 0);
+
+  // Streaming parser splits partial tag cleanly and passes non-tool HTML tags through
+  const parser = new ToolCallStreamParser(spec);
+  const chunks = ["  \n", "<div>hi</div> ", "<too", "l_calls>[{\"name\":\"code_exec\",", "\"input\":\"print(1)\"}]</tool_calls>\n"];
+  const emittedText = [];
+  for (const c of chunks) {
+    emittedText.push(...parser.push(c).textDeltas);
+  }
+  const done = parser.finish();
+  emittedText.push(...done.textDeltas);
+  assert.equal(emittedText.join(""), "  \n<div>hi</div> ");
+  assert.equal(done.toolCalls.length, 1);
+  assert.deepEqual(
+    { type: done.toolCalls[0].type, name: done.toolCalls[0].name, input: done.toolCalls[0].input },
+    { type: "custom", name: "code_exec", input: "print(1)" }
+  );
+
+  // Forced tool_choice fallback parses raw JSON without <tool_calls> wrapper
+  const forcedSpec = normalizeToolsSpec({
+    tools: [{ type: "function", function: { name: "get_weather" } }],
+    tool_choice: { type: "function", function: { name: "get_weather" } },
+  });
+  const forcedParsed = parseToolCallsFromText('{"city":"Boston"}', forcedSpec);
+  assert.equal(forcedParsed.toolCalls.length, 1);
+  assert.equal(forcedParsed.toolCalls[0].name, "get_weather");
+  assert.equal(forcedParsed.toolCalls[0].arguments, '{"city":"Boston"}');
+  assert.equal(forcedParsed.text, "");
+
+  // tool_choice: none disables tool parsing
+  const noneSpec = normalizeToolsSpec({
+    tools: [{ type: "function", function: { name: "get_weather" } }],
+    tool_choice: "none",
+  });
+  assert.equal(noneSpec.active, false);
+  const noneParsed = parseToolCallsFromText('<tool_calls>[{"name":"get_weather","arguments":{}}]</tool_calls>', noneSpec);
+  assert.equal(noneParsed.toolCalls.length, 0);
+});
+
+test("OpenAI /v1/chat/completions and /v1/responses full tool-calling lifecycle (streaming, non-streaming, legacy, multi-turn)", async () => {
+  const agyDir = mkdtempSync(join(tmpdir(), "agy-tools-mock-"));
+  const agyPath = join(agyDir, "agy");
+
+  writeFileSync(agyPath, `#!/usr/bin/env node
+process.stdin.setEncoding("utf8");
+let buffer = "";
+process.stdin.on("data", chunk => {
+  buffer += chunk;
+  const lines = buffer.split("\\n");
+  buffer = lines.pop();
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.event === "user") {
+      const prompt = String(msg.message?.content || "");
+      const convId = "conv-tools-1";
+      let deltas;
+      let finalResponse;
+
+      if (prompt.includes("Tool output (call_weather_1)") || prompt.includes("Tool output (")) {
+        const match = prompt.match(/Tool output \\([^)]+\\)(?: \\([^)]+\\))?:\\n([^\\n]+)/);
+        const toolVal = match ? match[1] : "unknown";
+        deltas = ["The weather ", "is " + toolVal + "."];
+        finalResponse = deltas.join("");
+      } else if (prompt.includes("TOOL CHOICE CONSTRAINT") && prompt.includes("tool_choice: none")) {
+        deltas = ["Plain answer without tools."];
+        finalResponse = deltas[0];
+      } else if (prompt.includes("tool_choice: none")) {
+        deltas = ["Plain answer without tools."];
+        finalResponse = deltas[0];
+      } else if (prompt.includes("NO_TOOL_PLAIN")) {
+        deltas = ["Direct ", "plain reply."];
+        finalResponse = deltas.join("");
+      } else {
+        deltas = [
+          "<tool",
+          "_calls>[{\\"id\\":\\"call_weather_1\\",\\"name\\":\\"get_weather\\",\\"arguments\\":{\\"city\\":\\"Boston\\"}}]</tool_calls>"
+        ];
+        finalResponse = deltas.join("");
+      }
+
+      const outLines = [
+        JSON.stringify({ event: "init", conversation_id: convId }),
+        ...deltas.map(d => JSON.stringify({ event: "step_update", step_update: { conversation_id: convId, text_delta: d } })),
+        JSON.stringify({ event: "result", result: { status: "SUCCESS", response: finalResponse, conversation_id: convId, usage: { input_tokens: 20, output_tokens: 12, total_tokens: 32 } } }),
+      ];
+      process.stdout.write(outLines.join("\\n") + "\\n", () => process.exit(0));
+    }
+  }
+});
+`);
+  chmodSync(agyPath, 0o700);
+
+  const config = {
+    host: "127.0.0.1",
+    port: 0,
+    agyPath,
+    cwd: process.cwd(),
+    mode: "accept-edits",
+    requestTimeoutSec: 10,
+  };
+  const catalog = [{ id: "gemini-3.8-flash-high", displayName: "Gemini 3.8 Flash (High)" }];
+  const bridge = createBridgeServer(config, catalog);
+  await listenBridge(bridge, config);
+  const baseUrl = `http://127.0.0.1:${bridge.address().port}`;
+  const weatherTool = {
+    type: "function",
+    function: {
+      name: "get_weather",
+      description: "Get weather",
+      parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+    },
+  };
+
+  try {
+    // 1. Non-streaming Chat Completions Turn 1 -> tool_calls
+    const turn1Res = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-3.8-flash-high",
+        tools: [weatherTool],
+        messages: [{ role: "user", content: "Weather in Boston?" }],
+      }),
+    });
+    assert.equal(turn1Res.status, 200);
+    const turn1Json = await turn1Res.json();
+    assert.equal(turn1Json.choices[0].finish_reason, "tool_calls");
+    assert.equal(turn1Json.choices[0].message.content, null);
+    assert.equal(turn1Json.choices[0].message.tool_calls.length, 1);
+    assert.equal(turn1Json.choices[0].message.tool_calls[0].id, "call_weather_1");
+    assert.equal(turn1Json.choices[0].message.tool_calls[0].type, "function");
+    assert.equal(turn1Json.choices[0].message.tool_calls[0].function.name, "get_weather");
+    assert.equal(turn1Json.choices[0].message.tool_calls[0].function.arguments, '{"city":"Boston"}');
+
+    // 2. Non-streaming Chat Completions Turn 2 -> role: "tool" -> final answer
+    const turn2Res = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-3.8-flash-high",
+        tools: [weatherTool],
+        messages: [
+          { role: "user", content: "Weather in Boston?" },
+          turn1Json.choices[0].message,
+          { role: "tool", tool_call_id: "call_weather_1", content: "68F sunny" },
+        ],
+      }),
+    });
+    assert.equal(turn2Res.status, 200);
+    const turn2Json = await turn2Res.json();
+    assert.equal(turn2Json.choices[0].finish_reason, "stop");
+    assert.equal(turn2Json.choices[0].message.content, "The weather is 68F sunny.");
+
+    // 3. Streaming Chat Completions -> delta.tool_calls without leaking <tool_calls>
+    const streamToolRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-3.8-flash-high",
+        tools: [weatherTool],
+        messages: [{ role: "user", content: "Weather in Boston?" }],
+        stream: true,
+      }),
+    });
+    assert.equal(streamToolRes.status, 200);
+    const sseDataLines = (await streamToolRes.text())
+      .split("\n")
+      .filter(l => l.startsWith("data: ") && l !== "data: [DONE]")
+      .map(l => JSON.parse(l.slice(6)));
+    const contentChunks = sseDataLines.map(c => c.choices[0].delta.content).filter(Boolean);
+    assert.equal(contentChunks.join(""), "");
+    const toolCallChunks = sseDataLines.flatMap(c => c.choices[0].delta.tool_calls || []);
+    assert.equal(toolCallChunks.length, 2);
+    assert.equal(toolCallChunks[0].id, "call_weather_1");
+    assert.equal(toolCallChunks[0].function.name, "get_weather");
+    assert.equal(toolCallChunks[1].function.arguments, '{"city":"Boston"}');
+    assert.equal(sseDataLines[sseDataLines.length - 1].choices[0].finish_reason, "tool_calls");
+
+    // 4. Streaming Chat Completions when tools are present but model answers with plain text
+    const streamPlainRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-3.8-flash-high",
+        tools: [weatherTool],
+        messages: [{ role: "user", content: "NO_TOOL_PLAIN" }],
+        stream: true,
+      }),
+    });
+    const plainChunks = (await streamPlainRes.text())
+      .split("\n")
+      .filter(l => l.startsWith("data: ") && l !== "data: [DONE]")
+      .map(l => JSON.parse(l.slice(6)));
+    assert.equal(plainChunks.map(c => c.choices[0].delta.content || "").join(""), "Direct plain reply.");
+    assert.equal(plainChunks[plainChunks.length - 1].choices[0].finish_reason, "stop");
+
+    // 5. Legacy functions + function_call support
+    const legacyRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-3.8-flash-high",
+        functions: [weatherTool.function],
+        function_call: { name: "get_weather" },
+        messages: [{ role: "user", content: "Weather in Boston?" }],
+      }),
+    });
+    const legacyJson = await legacyRes.json();
+    assert.equal(legacyJson.choices[0].finish_reason, "function_call");
+    assert.deepEqual(legacyJson.choices[0].message.function_call, {
+      name: "get_weather",
+      arguments: '{"city":"Boston"}',
+    });
+
+    // 6. Responses API streaming + non-streaming with function_call & function_call_output
+    const respStreamRes = await fetch(`${baseUrl}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-3.8-flash-high",
+        tools: [{ type: "function", name: "get_weather", parameters: { type: "object" } }],
+        input: "Weather in Boston?",
+        stream: true,
+      }),
+    });
+    assert.equal(respStreamRes.status, 200);
+    const respEvents = (await respStreamRes.text())
+      .split("\n")
+      .filter(l => l.startsWith("data: ") && l !== "data: [DONE]")
+      .map(l => JSON.parse(l.slice(6)));
+    assert.ok(respEvents.some(e => e.type === "response.function_call_arguments.delta" && e.delta === '{"city":"Boston"}'));
+    const respCompleted = respEvents.find(e => e.type === "response.completed")?.response;
+    assert.equal(respCompleted.output.length, 1);
+    assert.equal(respCompleted.output[0].type, "function_call");
+    assert.equal(respCompleted.output[0].name, "get_weather");
+    assert.equal(respCompleted.output[0].call_id, "call_weather_1");
+    assert.equal(respCompleted.output[0].arguments, '{"city":"Boston"}');
+    assert.equal(respCompleted.output_text, "");
+
+    // 7. Responses API Turn 2 with previous_response_id + function_call_output
+    const respTurn2Res = await fetch(`${baseUrl}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-3.8-flash-high",
+        previous_response_id: respCompleted.id,
+        tools: [{ type: "function", name: "get_weather", parameters: { type: "object" } }],
+        input: [{ type: "function_call_output", call_id: "call_weather_1", output: "72F clear" }],
+      }),
+    });
+    assert.equal(respTurn2Res.status, 200);
+    const respTurn2Json = await respTurn2Res.json();
+    assert.equal(respTurn2Json.output[0].type, "message");
+    assert.equal(respTurn2Json.output_text, "The weather is 72F clear.");
   } finally {
     await closeServer(bridge);
     rmSync(agyDir, { recursive: true, force: true });

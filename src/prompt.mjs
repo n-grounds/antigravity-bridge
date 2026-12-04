@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { appHome } from "./config.mjs";
+import { formatToolInstructions, normalizeToolsSpec } from "./tools.mjs";
 
 export const COMPACTION_PREFIX = "antigravity-bridge:compaction:v1:";
 
@@ -137,19 +138,33 @@ export function formatImagePart(part) {
 
 function formatToolPart(part) {
   if (part.type === "custom_tool_call_output" || part.type === "function_call_output" || part.type === "tool_call_output") {
-    const output = typeof part.output === "string" ? part.output : contentText(part.output) || JSON.stringify(part.output || "");
-    return `Tool output (${part.name || part.call_id || part.tool_call_id || "tool"}):\n${output}`;
+    const output = typeof part.output === "string"
+      ? part.output
+      : (contentText(part.output) || (part.output !== undefined ? JSON.stringify(part.output) : ""));
+    const id = part.call_id || part.tool_call_id || part.name || "tool";
+    const nameNote = (part.call_id || part.tool_call_id) && part.name ? ` (tool: ${part.name})` : "";
+    return `Tool output (${id})${nameNote}:\n${output}`;
   }
   if (part.type === "custom_tool_call" || part.type === "function_call" || part.type === "tool_call") {
-    const args = typeof part.arguments === "string" ? part.arguments : (part.input !== undefined ? JSON.stringify(part.input) : (part.function?.arguments || ""));
-    const name = part.name || part.call_id || part.tool_call_id || part.function?.name || "tool";
-    return `Tool call (${name}):\n${args}`;
+    const rawArgs = part.arguments !== undefined
+      ? part.arguments
+      : (part.input !== undefined ? part.input : (part.custom?.input ?? part.function?.arguments ?? ""));
+    const args = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs);
+    const name = part.name || part.function?.name || part.custom?.name || part.call_id || part.tool_call_id || "tool";
+    const callId = part.call_id || part.tool_call_id || part.id;
+    const idNote = callId && name !== callId ? `\n[tool_call_id: ${callId}]` : "";
+    return `Tool call (${name}):\n${args}${idNote}`;
   }
   return JSON.stringify(part);
 }
 
 function contentText(content) {
   if (typeof content === "string") return content;
+  if (typeof content === "number" || typeof content === "boolean") return String(content);
+  if (isObject(content)) {
+    if (typeof content.text === "string") return content.text;
+    return JSON.stringify(content);
+  }
   if (!Array.isArray(content)) return "";
   return content.map(part => {
     if (typeof part === "string") return part;
@@ -193,13 +208,64 @@ function itemText(item) {
   if (item.type === "input_image" || item.type === "image" || item.type === "image_url") {
     return formatImagePart(item);
   }
-  if (item.type === "custom_tool_call_output" || item.type === "function_call_output" || item.type === "custom_tool_call" || item.type === "function_call") {
+  if (item.type === "custom_tool_call_output" || item.type === "function_call_output" || item.type === "tool_call_output" || item.type === "custom_tool_call" || item.type === "function_call" || item.type === "tool_call") {
     return formatToolPart(item);
   }
   return contentText(item.content);
 }
 
-export function buildAgyPrompt(payload) {
+function formatSingleToolCall(tc) {
+  if (!isObject(tc)) return "";
+  const fnName = tc.function?.name || tc.custom?.name || tc.name || tc.id || "tool";
+  const rawArgs = tc.function?.arguments ?? tc.custom?.input ?? tc.arguments ?? tc.input ?? "";
+  const fnArgs = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs);
+  const idNote = tc.id && fnName !== tc.id ? `\n[tool_call_id: ${tc.id}]` : "";
+  return `Tool call (${fnName}):\n${fnArgs}${idNote}`;
+}
+
+function appendRoleMessage(msg, sections, systemInstructions) {
+  if (!msg || typeof msg !== "object") return;
+  const role = String(msg.role || "user").toLowerCase();
+  const text = contentText(msg.content);
+
+  if (role === "system" || role === "developer") {
+    if (text) systemInstructions.push(text);
+    return;
+  }
+
+  if (role === "tool" || role === "function") {
+    const toolId = msg.tool_call_id || msg.name || "tool";
+    const nameNote = msg.tool_call_id && msg.name ? ` (tool: ${msg.name})` : "";
+    sections.push(`Tool output (${toolId})${nameNote}:\n${text}`);
+    return;
+  }
+
+  if (role === "assistant") {
+    const parts = [];
+    if (text) parts.push(text);
+    if (Array.isArray(msg.tool_calls)) {
+      for (const tc of msg.tool_calls) {
+        const formatted = formatSingleToolCall(tc);
+        if (formatted) parts.push(formatted);
+      }
+    }
+    if (isObject(msg.function_call)) {
+      const formatted = formatSingleToolCall({ function: msg.function_call });
+      if (formatted) parts.push(formatted);
+    }
+    if (parts.length > 0) {
+      sections.push(`Assistant:\n${parts.join("\n")}`);
+    }
+    return;
+  }
+
+  if (text) {
+    const label = role === "user" ? "User" : role.replace(/^./, char => char.toUpperCase());
+    sections.push(`${label}:\n${text}`);
+  }
+}
+
+export function buildAgyPrompt(payload, { includeTools = true } = {}) {
   const sections = [];
   const systemInstructions = [];
 
@@ -209,45 +275,15 @@ export function buildAgyPrompt(payload) {
   if (payload.instructions) {
     systemInstructions.push(itemText(payload.instructions));
   }
+  if (includeTools) {
+    const toolInstructions = formatToolInstructions(normalizeToolsSpec(payload));
+    if (toolInstructions) systemInstructions.push(toolInstructions);
+  }
 
   // Handle OpenAI Chat messages format: { messages: [...] }
   if (Array.isArray(payload.messages)) {
     for (const msg of payload.messages) {
-      if (!msg || typeof msg !== "object") continue;
-      const role = String(msg.role || "user").toLowerCase();
-      const text = contentText(msg.content);
-
-      if (role === "system" || role === "developer") {
-        if (text) systemInstructions.push(text);
-        continue;
-      }
-
-      if (role === "tool" || role === "function") {
-        const toolId = msg.tool_call_id || msg.name || "tool";
-        sections.push(`Tool output (${toolId}):\n${text}`);
-        continue;
-      }
-
-      if (role === "assistant") {
-        const parts = [];
-        if (text) parts.push(text);
-        if (Array.isArray(msg.tool_calls)) {
-          for (const tc of msg.tool_calls) {
-            const fnName = tc.function?.name || tc.name || tc.id || "tool";
-            const fnArgs = tc.function?.arguments || tc.arguments || "";
-            parts.push(`Tool call (${fnName}):\n${fnArgs}`);
-          }
-        }
-        if (parts.length > 0) {
-          sections.push(`Assistant:\n${parts.join("\n")}`);
-        }
-        continue;
-      }
-
-      // Default role (user)
-      if (text) {
-        sections.push(`User:\n${text}`);
-      }
+      appendRoleMessage(msg, sections, systemInstructions);
     }
   }
 
@@ -258,10 +294,26 @@ export function buildAgyPrompt(payload) {
       sections.push(`User:\n${input}`);
     } else if (Array.isArray(input)) {
       for (const item of input) {
+        if (typeof item === "string") {
+          if (item) sections.push(`User:\n${item}`);
+          continue;
+        }
+        if (!item || typeof item !== "object") continue;
+        if (item.type === "custom_tool_call" || item.type === "function_call" || item.type === "tool_call") {
+          sections.push(`Assistant:\n${formatToolPart(item)}`);
+          continue;
+        }
+        if (item.type === "custom_tool_call_output" || item.type === "function_call_output" || item.type === "tool_call_output") {
+          sections.push(formatToolPart(item));
+          continue;
+        }
+        if (item.role || item.type === "message") {
+          appendRoleMessage({ ...item, role: item.role || "user" }, sections, systemInstructions);
+          continue;
+        }
         const text = itemText(item);
         if (!text) continue;
-        const role = item?.role || (item?.type === "message" ? "user" : "context");
-        sections.push(`${String(role).replace(/^./, char => char.toUpperCase())}:\n${text}`);
+        sections.push(`Context:\n${text}`);
       }
     } else {
       sections.push(`User:\n${JSON.stringify(input)}`);

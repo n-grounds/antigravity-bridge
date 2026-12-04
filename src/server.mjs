@@ -17,6 +17,11 @@ import {
   imageCacheDir,
 } from "./prompt.mjs";
 import { AgyError, runAgyTurn } from "./agy.mjs";
+import {
+  normalizeToolsSpec,
+  parseToolCallsFromText,
+  ToolCallStreamParser,
+} from "./tools.mjs";
 
 const MAX_ENCODED_BODY_BYTES = 64 * 1024 * 1024;
 const MAX_DECODED_BODY_BYTES = 128 * 1024 * 1024;
@@ -105,24 +110,82 @@ function usage(result) {
   };
 }
 
-function responseBody({ id, model, text, status = "completed", result }) {
+function responseBody({ id, model, text, status = "completed", output, result }) {
   const itemId = `msg_${randomUUID().replaceAll("-", "")}`;
+  const items = output ?? [{
+    id: itemId,
+    type: "message",
+    status: status === "completed" ? "completed" : status,
+    role: "assistant",
+    content: [{ type: "output_text", text: text || "", annotations: [] }],
+  }];
   return {
     id,
     object: "response",
     created_at: Math.floor(Date.now() / 1000),
     status,
     model,
-    output: [{
-      id: itemId,
-      type: "message",
-      status: status === "completed" ? "completed" : status,
-      role: "assistant",
-      content: [{ type: "output_text", text: text || "", annotations: [] }],
-    }],
+    output: items,
     output_text: text || "",
     usage: result ? usage(result) : null,
   };
+}
+
+function chatToolCallEntry(tc) {
+  if (tc.type === "custom") {
+    return {
+      id: tc.id,
+      type: "custom",
+      custom: { name: tc.name, input: tc.input },
+    };
+  }
+  return {
+    id: tc.id,
+    type: "function",
+    function: { name: tc.name, arguments: tc.arguments },
+  };
+}
+
+function emitResponseToolCall(emit, outputIndex, tc, sequence) {
+  if (tc.type === "custom") {
+    const itemId = `ctc_${randomUUID().replaceAll("-", "")}`;
+    emit("response.output_item.added", {
+      output_index: outputIndex,
+      item: { id: itemId, type: "custom_tool_call", status: "in_progress", call_id: tc.id, name: tc.name, input: "" },
+    }, sequence);
+    emit("response.custom_tool_call_input.delta", {
+      item_id: itemId,
+      output_index: outputIndex,
+      delta: tc.input,
+    }, sequence);
+    emit("response.custom_tool_call_input.done", {
+      item_id: itemId,
+      output_index: outputIndex,
+      input: tc.input,
+    }, sequence);
+    const doneItem = { id: itemId, type: "custom_tool_call", status: "completed", call_id: tc.id, name: tc.name, input: tc.input };
+    emit("response.output_item.done", { output_index: outputIndex, item: doneItem }, sequence);
+    return doneItem;
+  }
+
+  const itemId = `fc_${randomUUID().replaceAll("-", "")}`;
+  emit("response.output_item.added", {
+    output_index: outputIndex,
+    item: { id: itemId, type: "function_call", status: "in_progress", call_id: tc.id, name: tc.name, arguments: "" },
+  }, sequence);
+  emit("response.function_call_arguments.delta", {
+    item_id: itemId,
+    output_index: outputIndex,
+    delta: tc.arguments,
+  }, sequence);
+  emit("response.function_call_arguments.done", {
+    item_id: itemId,
+    output_index: outputIndex,
+    arguments: tc.arguments,
+  }, sequence);
+  const doneItem = { id: itemId, type: "function_call", status: "completed", call_id: tc.id, name: tc.name, arguments: tc.arguments };
+  emit("response.output_item.done", { output_index: outputIndex, item: doneItem }, sequence);
+  return doneItem;
 }
 
 function sse(res, event, sequence, data) {
@@ -249,6 +312,7 @@ export function resolveModel(payload, models) {
 async function runAgyResponse({ config, models, payload, conversations, responseStates, signal, emit }) {
   const effectivePayload = expandPreviousResponse(payload, responseStates, { conversations });
   const selected = resolveModel(effectivePayload, models);
+  const toolSpec = normalizeToolsSpec(effectivePayload);
   const prompt = buildAgyPrompt(effectivePayload);
   if (!prompt) throw new AgyError("input is required", "INPUT_REQUIRED");
 
@@ -257,19 +321,143 @@ async function runAgyResponse({ config, models, payload, conversations, response
   const previous = typeof effectivePayload.previous_response_id === "string"
     ? conversations.get(effectivePayload.previous_response_id)
     : (effectivePayload.conversation_id || undefined);
-  const initial = responseBody({ id: responseId, model: selected.route, text: "", status: "in_progress" });
-  const itemId = initial.output[0].id;
-  emit("response.created", { response: initial }, sequence);
-  emit("response.output_item.added", { output_index: 0, item: initial.output[0] }, sequence);
-  emit("response.content_part.added", {
-    item_id: itemId,
-    output_index: 0,
-    content_index: 0,
-    part: { type: "output_text", text: "", annotations: [] },
-  }, sequence);
-
-  let sentDelta = false;
   const effort = effectivePayload.reasoning_effort || effectivePayload.reasoning?.effort || effectivePayload.effort;
+
+  if (!toolSpec.active) {
+    const initial = responseBody({ id: responseId, model: selected.route, text: "", status: "in_progress" });
+    const itemId = initial.output[0].id;
+    emit("response.created", { response: initial }, sequence);
+    emit("response.output_item.added", { output_index: 0, item: initial.output[0] }, sequence);
+    emit("response.content_part.added", {
+      item_id: itemId,
+      output_index: 0,
+      content_index: 0,
+      part: { type: "output_text", text: "", annotations: [] },
+    }, sequence);
+
+    let sentDelta = false;
+    const result = await runAgyPrompt({
+      config,
+      selected,
+      payload: effectivePayload,
+      prompt,
+      mode: effectivePayload.mode || config.mode,
+      effort,
+      conversationId: previous,
+      signal,
+      onEvent: event => {
+        const delta = event.kind === "step" && typeof event.step.text_delta === "string"
+          ? event.step.text_delta
+          : "";
+        if (!delta) return;
+        sentDelta = true;
+        emit("response.output_text.delta", {
+          item_id: itemId,
+          output_index: 0,
+          content_index: 0,
+          delta,
+        }, sequence);
+      },
+    });
+    if (result.conversation_id) conversations.set(responseId, result.conversation_id);
+    const finalText = result.response || "";
+    if (!sentDelta && finalText) {
+      emit("response.output_text.delta", {
+        item_id: itemId,
+        output_index: 0,
+        content_index: 0,
+        delta: finalText,
+      }, sequence);
+    }
+    emit("response.output_text.done", {
+      item_id: itemId,
+      output_index: 0,
+      content_index: 0,
+      text: finalText,
+    }, sequence);
+    emit("response.content_part.done", {
+      item_id: itemId,
+      output_index: 0,
+      content_index: 0,
+      part: { type: "output_text", text: finalText, annotations: [] },
+    }, sequence);
+    const completed = responseBody({ id: responseId, model: selected.route, text: finalText, result });
+    completed.output[0].id = itemId;
+    emit("response.output_item.done", { output_index: 0, item: completed.output[0] }, sequence);
+    emit("response.completed", { response: completed }, sequence);
+    rememberResponse(responseStates, effectivePayload, completed);
+    return { responseId, response: completed, result };
+  }
+
+  // Tools active: lazily open message item only if text is emitted, and emit function_call / custom_tool_call items
+  const initial = responseBody({ id: responseId, model: selected.route, text: "", status: "in_progress", output: [] });
+  emit("response.created", { response: initial }, sequence);
+
+  const streamParser = new ToolCallStreamParser(toolSpec);
+  const outputItems = [];
+  let nextOutputIndex = 0;
+  let messageState = null;
+
+  const ensureMessageOpen = () => {
+    if (messageState) return;
+    const itemId = `msg_${randomUUID().replaceAll("-", "")}`;
+    const outputIndex = nextOutputIndex++;
+    const item = {
+      id: itemId,
+      type: "message",
+      status: "in_progress",
+      role: "assistant",
+      content: [{ type: "output_text", text: "", annotations: [] }],
+    };
+    messageState = { itemId, outputIndex, text: "" };
+    emit("response.output_item.added", { output_index: outputIndex, item }, sequence);
+    emit("response.content_part.added", {
+      item_id: itemId,
+      output_index: outputIndex,
+      content_index: 0,
+      part: { type: "output_text", text: "", annotations: [] },
+    }, sequence);
+  };
+
+  const emitTextDelta = delta => {
+    if (!delta) return;
+    ensureMessageOpen();
+    messageState.text += delta;
+    emit("response.output_text.delta", {
+      item_id: messageState.itemId,
+      output_index: messageState.outputIndex,
+      content_index: 0,
+      delta,
+    }, sequence);
+  };
+
+  const closeMessageIfOpen = () => {
+    if (!messageState) return;
+    const { itemId, outputIndex, text } = messageState;
+    emit("response.output_text.done", {
+      item_id: itemId,
+      output_index: outputIndex,
+      content_index: 0,
+      text,
+    }, sequence);
+    emit("response.content_part.done", {
+      item_id: itemId,
+      output_index: outputIndex,
+      content_index: 0,
+      part: { type: "output_text", text, annotations: [] },
+    }, sequence);
+    const doneItem = {
+      id: itemId,
+      type: "message",
+      status: "completed",
+      role: "assistant",
+      content: [{ type: "output_text", text, annotations: [] }],
+    };
+    emit("response.output_item.done", { output_index: outputIndex, item: doneItem }, sequence);
+    outputItems.push(doneItem);
+    messageState = null;
+  };
+
   const result = await runAgyPrompt({
     config,
     selected,
@@ -284,40 +472,40 @@ async function runAgyResponse({ config, models, payload, conversations, response
         ? event.step.text_delta
         : "";
       if (!delta) return;
-      sentDelta = true;
-      emit("response.output_text.delta", {
-        item_id: itemId,
-        output_index: 0,
-        content_index: 0,
-        delta,
-      }, sequence);
+      for (const textDelta of streamParser.push(delta).textDeltas) {
+        emitTextDelta(textDelta);
+      }
     },
   });
   if (result.conversation_id) conversations.set(responseId, result.conversation_id);
-  const finalText = result.response || "";
-  if (!sentDelta && finalText) {
-    emit("response.output_text.delta", {
-      item_id: itemId,
-      output_index: 0,
-      content_index: 0,
-      delta: finalText,
-    }, sequence);
+
+  const finished = streamParser.finish(result.response || "");
+  for (const textDelta of finished.textDeltas) {
+    emitTextDelta(textDelta);
   }
-  emit("response.output_text.done", {
-    item_id: itemId,
-    output_index: 0,
-    content_index: 0,
-    text: finalText,
-  }, sequence);
-  emit("response.content_part.done", {
-    item_id: itemId,
-    output_index: 0,
-    content_index: 0,
-    part: { type: "output_text", text: finalText, annotations: [] },
-  }, sequence);
-  const completed = responseBody({ id: responseId, model: selected.route, text: finalText, result });
-  completed.output[0].id = itemId;
-  emit("response.output_item.done", { output_index: 0, item: completed.output[0] }, sequence);
+  closeMessageIfOpen();
+
+  for (const tc of finished.toolCalls) {
+    const doneItem = emitResponseToolCall(emit, nextOutputIndex++, tc, sequence);
+    outputItems.push(doneItem);
+  }
+
+  if (outputItems.length === 0) {
+    ensureMessageOpen();
+    closeMessageIfOpen();
+  }
+
+  const outputText = outputItems
+    .filter(item => item.type === "message")
+    .map(item => item.content.map(c => c.text || "").join(""))
+    .join("");
+  const completed = responseBody({
+    id: responseId,
+    model: selected.route,
+    text: outputText,
+    output: outputItems,
+    result,
+  });
   emit("response.completed", { response: completed }, sequence);
   rememberResponse(responseStates, effectivePayload, completed);
   return { responseId, response: completed, result };
@@ -329,7 +517,7 @@ async function runAgyCompaction({ config, models, payload, conversations, respon
   const previous = typeof effectivePayload.previous_response_id === "string"
     ? conversations.get(effectivePayload.previous_response_id)
     : (effectivePayload.conversation_id || undefined);
-  const source = buildAgyPrompt(effectivePayload)
+  const source = buildAgyPrompt(effectivePayload, { includeTools: false })
     || (previous ? "Use the preceding conversation in this AGY session as the source context." : "");
   if (!source) throw new AgyError("input is required for compaction", "INPUT_REQUIRED");
   const prompt = `${source}\n\nSummarize the preceding coding conversation for a later continuation. Preserve the user's goals, relevant decisions, file paths, commands, errors, and unfinished work. Be concise and do not invent facts.`;
@@ -723,6 +911,7 @@ export function createBridgeServer(config, models) {
           throw new AgyError("messages array is required and must not be empty", "INVALID_MESSAGES");
         }
 
+        const toolSpec = normalizeToolsSpec(payload);
         const prompt = buildAgyPrompt(payload);
         if (!prompt) {
           throw new AgyError("Could not build a prompt from the provided messages", "INPUT_REQUIRED");
@@ -749,23 +938,29 @@ export function createBridgeServer(config, models) {
               "access-control-allow-origin": "*",
             });
 
-            // Initial chunk announcing role
-            sseRaw(res, {
-              id: chatId,
-              object: "chat.completion.chunk",
-              created: createdTime,
-              model: selected.route,
-              system_fingerprint: "fp_antigravity",
-              choices: [
-                {
-                  index: 0,
-                  delta: { role: "assistant", content: "" },
-                  logprobs: null,
-                  finish_reason: null,
-                },
-              ],
-            });
+            const emitChatChunk = (delta, finishReason = null, extra = {}) => {
+              sseRaw(res, {
+                id: chatId,
+                object: "chat.completion.chunk",
+                created: Math.floor(Date.now() / 1000),
+                model: selected.route,
+                system_fingerprint: "fp_antigravity",
+                choices: [
+                  {
+                    index: 0,
+                    delta,
+                    logprobs: null,
+                    finish_reason: finishReason,
+                  },
+                ],
+                ...extra,
+              });
+            };
 
+            // Initial chunk announcing role
+            emitChatChunk({ role: "assistant", content: "" });
+
+            const streamParser = toolSpec.active ? new ToolCallStreamParser(toolSpec) : null;
             let sentDelta = false;
             const result = await runAgyPrompt({
               config,
@@ -781,63 +976,56 @@ export function createBridgeServer(config, models) {
                   ? event.step.text_delta
                   : "";
                 if (!delta) return;
+                if (streamParser) {
+                  for (const textDelta of streamParser.push(delta).textDeltas) {
+                    sentDelta = true;
+                    emitChatChunk({ content: textDelta });
+                  }
+                  return;
+                }
                 sentDelta = true;
-                sseRaw(res, {
-                  id: chatId,
-                  object: "chat.completion.chunk",
-                  created: Math.floor(Date.now() / 1000),
-                  model: selected.route,
-                  system_fingerprint: "fp_antigravity",
-                  choices: [
-                    {
-                      index: 0,
-                      delta: { content: delta },
-                      logprobs: null,
-                      finish_reason: null,
-                    },
-                  ],
-                });
+                emitChatChunk({ content: delta });
               },
             });
 
             if (result.conversation_id) conversations.set(chatId, result.conversation_id);
             const finalText = result.response || "";
+            let finishReason = "stop";
 
-            if (!sentDelta && finalText) {
-              sseRaw(res, {
-                id: chatId,
-                object: "chat.completion.chunk",
-                created: Math.floor(Date.now() / 1000),
-                model: selected.route,
-                system_fingerprint: "fp_antigravity",
-                choices: [
-                  {
-                    index: 0,
-                    delta: { content: finalText },
-                    logprobs: null,
-                    finish_reason: null,
-                  },
-                ],
-              });
+            if (streamParser) {
+              const finished = streamParser.finish(finalText);
+              for (const textDelta of finished.textDeltas) {
+                sentDelta = true;
+                emitChatChunk({ content: textDelta });
+              }
+              if (finished.toolCalls.length > 0) {
+                if (toolSpec.isLegacyFunctions) {
+                  const first = finished.toolCalls[0];
+                  emitChatChunk({ function_call: { name: first.name, arguments: "" } });
+                  if (first.arguments) {
+                    emitChatChunk({ function_call: { arguments: first.arguments } });
+                  }
+                  finishReason = "function_call";
+                } else {
+                  for (let i = 0; i < finished.toolCalls.length; i++) {
+                    const tc = finished.toolCalls[i];
+                    if (tc.type === "custom") {
+                      emitChatChunk({ tool_calls: [{ index: i, id: tc.id, type: "custom", custom: { name: tc.name, input: "" } }] });
+                      if (tc.input) emitChatChunk({ tool_calls: [{ index: i, custom: { input: tc.input } }] });
+                    } else {
+                      emitChatChunk({ tool_calls: [{ index: i, id: tc.id, type: "function", function: { name: tc.name, arguments: "" } }] });
+                      if (tc.arguments) emitChatChunk({ tool_calls: [{ index: i, function: { arguments: tc.arguments } }] });
+                    }
+                  }
+                  finishReason = "tool_calls";
+                }
+              }
+            } else if (!sentDelta && finalText) {
+              emitChatChunk({ content: finalText });
             }
 
             // Finish chunk
-            sseRaw(res, {
-              id: chatId,
-              object: "chat.completion.chunk",
-              created: Math.floor(Date.now() / 1000),
-              model: selected.route,
-              system_fingerprint: "fp_antigravity",
-              choices: [
-                {
-                  index: 0,
-                  delta: {},
-                  logprobs: null,
-                  finish_reason: "stop",
-                },
-              ],
-              usage: chatUsage(result),
-            });
+            emitChatChunk({}, finishReason, { usage: chatUsage(result) });
 
             if (!res.writableEnded) res.end("data: [DONE]\n\n");
             return;
@@ -856,6 +1044,33 @@ export function createBridgeServer(config, models) {
           });
 
           if (result.conversation_id) conversations.set(chatId, result.conversation_id);
+          const parsed = parseToolCallsFromText(result.response || "", toolSpec);
+          let message;
+          let finishReason = "stop";
+          if (parsed.toolCalls.length > 0) {
+            if (toolSpec.isLegacyFunctions) {
+              const first = parsed.toolCalls[0];
+              message = {
+                role: "assistant",
+                content: parsed.text || null,
+                function_call: { name: first.name, arguments: first.arguments },
+              };
+              finishReason = "function_call";
+            } else {
+              message = {
+                role: "assistant",
+                content: parsed.text || null,
+                tool_calls: parsed.toolCalls.map(chatToolCallEntry),
+              };
+              finishReason = "tool_calls";
+            }
+          } else {
+            message = {
+              role: "assistant",
+              content: result.response || "",
+            };
+          }
+
           const responsePayload = {
             id: chatId,
             object: "chat.completion",
@@ -865,12 +1080,9 @@ export function createBridgeServer(config, models) {
             choices: [
               {
                 index: 0,
-                message: {
-                  role: "assistant",
-                  content: result.response || "",
-                },
+                message,
                 logprobs: null,
-                finish_reason: "stop",
+                finish_reason: finishReason,
               },
             ],
             usage: chatUsage(result),
